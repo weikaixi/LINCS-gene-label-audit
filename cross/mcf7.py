@@ -1,0 +1,85 @@
+"""Independent platform check. No row-level values written."""
+import zipfile,io,csv,gzip,sys,json,collections,hashlib
+from pathlib import Path
+import numpy as np
+from urllib.request import urlopen,Request
+folder=Path(__file__).resolve().parent
+assert __debug__ and hashlib.sha256((folder/'geo.py').read_bytes()).hexdigest()=='371b1933e73108520adc2a4608ce8881ccc757193fa5c34e832a451449e17297'
+sys.path.insert(0,str(folder));import geo as g
+import scipy,scipy.stats as st
+s=Path(sys.argv[1]);ip=folder/'inputs'
+if not ip.exists():
+ kit=s.parent/'sd_stratified__2026-12-19__v05/reviewer02'
+ gene=s.parent/'public_external_perturbation_sources__2026-12-15__v27/geneinfo_beta.txt'
+ doc=Path('docs')/s.name
+else:kit=Path(sys.argv[2]);gene=Path(sys.argv[3]);doc=ip
+g.root=s/'F';g.root.mkdir();g.ledger=[];g.failures=[]
+meta=dict(utc=g.utc(),schema='EXT.4',code=g.sha(Path(__file__).read_bytes()),numpy=np.__version__,scipy=scipy.__version__,python=sys.version,raw=False)
+g.pin(doc/'mcf7.md','b56573536673ed0ab8db11d7b6e60de65b643df3d50edd76d6b2cc12db52cc7c')
+K=kit/'stratified'
+run=json.loads(g.pin(K/'live/result.json','c0834e8560b637904f42f4f535bff922869e54d8094c7d563b72ab2711ce9c15'))
+requests={r['id']:r for r in g.tab(g.pin(K/'live/requests.tsv','9c335fea4689dab0094d54a0240873e97368452df879bc2599bdbe9f05f2cd45'))}
+prof=[r for r in g.tab(g.pin(K/'live/profiles.tsv','2b2813b3e71ea79d0778d125f7d647aa6401a316f4cbf791082274b8dcc72e4a')) if r['key']=='R025']
+def rows(x):return list(csv.DictReader(io.StringIO(x.decode('utf-8-sig'))))
+mp=np.array([int(r['control_source']) for r in rows(g.pin(K/'inputs/positions.csv','e3ee1d9aa0f82aff3aa34b8f62abfe1394b8a459a16e76c4e63a0fe8ca64e9c0'))])
+info=g.tab(g.pin(gene,'e739d06bad42ff9285c00b778e65d8999425062a3375cc7e7cdab0e7154490b5'))
+genes={r['gene_id']:r['gene_symbol']for r in info};ids=sorted(genes)
+assert len(ids)==len(info)==12328 and g.vhash(ids)==run['axis_hash_lf_noeol']['rid']
+sym=[genes[x]for x in ids];assert g.vhash(sym)==run['axis_hash_lf_noeol']['labels']
+with zipfile.ZipFile(io.BytesIO(g.pin(kit/'initial/SourceTables.zip','00812d6c55b96db3aab4b793083940a635b14579ea82f89ed41d08997600ed36')))as zz:
+ lm={r['gene_id']for r in rows(zz.read('reproduction/outputs/S27_landmark_order.csv'))}
+assert len(lm)==978 and lm=={r['gene_id']for r in info if r['feature_space']=='landmark'}
+def fetch(k,u=None):
+ a=requests[k] if u is None else {}
+ if a:u=a['url']
+ assert u.startswith(('https://ftp.ncbi.nlm.nih.gov/geo/samples/','https://lincs-dcic.s3.amazonaws.com/','https://s3.amazonaws.com/macchiato.clue.io/'))
+ h={'User-Agent':'DataIntegrityMethods/1.0','Accept-Encoding':'identity'}
+ if a:h['If-Match']=a['observed_etag']
+ n=int(a.get('received',350000));cr=None
+ if a.get('start'):
+  start=int(a['start']);end=start+n-1;h['Range']='bytes='+str(start)+'-'+str(end);cr='bytes '+str(start)+'-'+str(end)+'/'+str(run['source_size'])
+ led=dict(id=k,url=u,utc=g.utc(),window=h.get('Range',''));g.ledger.append(led)
+ with urlopen(Request(u,headers=h),timeout=45) as f:
+  assert f.status==(206 if cr else 200) and (not cr or cr==f.headers.get('Content-Range'))
+  z=f.read(n+1);assert len(z)<=n
+  led.update(length=len(z),sha256=g.sha(z),http=f.status,etag=f.headers.get('etag',''))
+  if a:assert len(z)==n and led['sha256']==a['sha256'] and led['etag']==a['observed_etag']
+ return z
+def corr(a,b):return float(st.spearmanr(a,b).statistic)
+tests=[];qc=[]
+def do():
+ h,*tt=list(csv.reader(io.StringIO(gzip.decompress(fetch('R025')).decode('utf-8-sig')),delimiter='\t'))
+ assert h[0]=='symbol' and h[1:]==[t['profile']for t in prof] and len(prof)==3 and [r[0]for r in tt]==sym
+ y=np.array([r[1:]for r in tt],float)
+ x=np.stack([np.frombuffer(fetch('ref_'+t['source_index']),dtype='<f8')for t in prof],1)
+ assert x.shape==y.shape==(12328,3) and np.isfinite(x).all() and np.isfinite(y).all()
+ valid=mp>=0;assert valid.sum()==12326 and abs(x[mp[valid]]-y[valid]).max()<=1e-5
+ meta.update(n_mapping=int(valid.sum()),max_mapping=float(abs(x[mp[valid]]-y[valid]).max()))
+ rnas=[];n=collections.Counter(sym);a=set(t for t in sym if n[t]==1 and t)
+ qc.append(dict(source='R025',n_rows=len(sym),duplicate_keys=sum(k>1 for k in n.values()),usable=len(a)))
+ for j in [1,2,3]:
+  k='GSM'+str(5560634+j);url='https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM5560nnn/'+k+'/suppl/'+k+'_MCF7_control_'+str(j)+'.txt.gz'
+  hd,*t=list(csv.reader(io.StringIO(gzip.decompress(fetch(k,url)).decode('utf-8-sig')),delimiter='\t'))
+  assert [q.replace(' ','')for q in hd]==['ID','GeneSymbol','normalizeddata(log2)','rawdata(FPKM)'] and all(len(r)==4 for r in t)
+  c=collections.Counter(r[1] for r in t)
+  z={r[1]:g.fvalue(r[3]) for r in t if c[r[1]]==1 and r[1]}
+  z={m:q for m,q in z.items() if np.isfinite(q)};a.intersection_update(z)
+  qc.append(dict(source=k,n_rows=len(t),duplicate_keys=sum(m>1 for m in c.values()),usable=len(z),not_in_lincs=len(set(z)-set(n))))
+  rnas.append(z)
+ for scope in ['all','landmarks']:
+  ii=[i for i,t in enumerate(sym) if t in a and (scope=='all' or ids[i] in lm)]
+  assert len(ii)>2
+  r=np.array([[z[sym[i]]for z in rnas]for i in ii]);A=x[ii];B=y[ii]
+  for j,k in [(-1,-1)]+[(j,k) for j in range(3)for k in range(3)]:
+   aa,bb,rr=[np.median(w,axis=1) for w in (A,B,r)] if j==-1 else (A[:,j],B[:,j],r[:,k])
+   assert all(np.ptp(t)>0 for t in (aa,bb,rr))
+   q,c=corr(aa,rr),corr(bb,rr)
+   tests.append(dict(scope=scope,lincs=j+1,rna=k+1,matched=len(ii),source=q,displayed=c,delta=q-c))
+   if j<0:print(tests[-1])
+ print(qc)
+try:do()
+except Exception as e:g.fail('F',e);raise
+finally:
+ for kind,values in [('sources',g.ledger),('checks',tests),('eligibility',qc)]:g.table(kind+'.tsv',values)
+ meta.update(end=g.utc(),body_bytes=sum(r.get('length',0) for r in g.ledger),errors=g.failures)
+ g.dump('run.json',meta)
