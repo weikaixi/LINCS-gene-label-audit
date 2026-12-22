@@ -1,0 +1,5 @@
+numpy==2.2.5
+scipy==1.15.3
+h5py==3.16.0
+matplotlib==3.10.3
+Pillow==12.2.0
